@@ -1136,6 +1136,51 @@ def cabecera_sin_perdida(ruta: Path) -> tuple[int, int] | None:
     return None
 
 
+def calidad_de_archivo(ruta: Path) -> AudioQuality | None:
+    """La calidad real de un archivo de audio que ya está en el disco, o None.
+
+    Sirve para lo que no se bajó con la app (música propia que se importa):
+    nadie sabe de dónde salió, pero el archivo sí dice qué es. FLAC y WAV salen
+    de su cabecera, que no pide nada más; el resto (MP3, M4A, Opus, Vorbis), de
+    mutagen, que viene en la app y en la consola. Con un formato que no se sabe
+    medir (o si falta mutagen) devuelve None y la canción se queda sin etiqueta
+    de calidad, que es mejor que una inventada.
+    """
+    cabecera = cabecera_sin_perdida(ruta)
+    if cabecera is not None:
+        try:
+            with open(ruta, "rb") as archivo:
+                es_flac = archivo.read(4) == b"fLaC"
+        except OSError:
+            return None
+        hz, bits = cabecera
+        return AudioQuality("flac" if es_flac else "wav", hz=hz, bits=bits)
+    try:
+        import mutagen
+
+        leido = mutagen.File(str(ruta))
+    except Exception:
+        return None
+    info = getattr(leido, "info", None)
+    if leido is None or info is None:
+        return None
+    clase = type(leido).__name__
+    if clase == "MP4":
+        # Un M4A es AAC, salvo el ALAC de Apple, que no pierde nada.
+        codec = "alac" if str(getattr(info, "codec", "")).lower().startswith("alac") else "aac"
+    else:
+        codec = {"FLAC": "flac", "MP3": "mp3", "MP2": "mp3", "OggOpus": "opus", "OggVorbis": "vorbis",
+                 "WAVE": "wav", "AIFF": "aiff"}.get(clase, "")
+    if not codec:
+        return None
+    frecuencia = int(getattr(info, "sample_rate", 0) or 0) or None
+    if codec in CODECS_SIN_PERDIDA:
+        profundidad = int(getattr(info, "bits_per_sample", 0) or 0) or None
+        return AudioQuality(codec, hz=frecuencia, bits=profundidad)
+    bitrate = float(getattr(info, "bitrate", 0) or 0)
+    return AudioQuality(codec, kbps=round(bitrate / 1000, 1) if bitrate else None, hz=frecuencia)
+
+
 def mensaje_claro(error: Exception) -> str:
     """Convierte un fallo del motor en algo que se entienda."""
     crudo = str(error)
@@ -2008,6 +2053,12 @@ class YtDlpDownloader:
         if opts.audio_only:
             if opts.audio_format in FORMATOS_SIN_PERDIDA:
                 return "ba/b"
+            if opts.max_audio_kbps:
+                # Lo mejor que quepa, sin pérdida solo si no hay otra cosa; el «?»
+                # deja pasar lo que no dice su bitrate. Si nada cabe, «wa» es lo
+                # más flaco: mejor algo que un «formato no disponible».
+                tope = f"[abr<=?{opts.max_audio_kbps}]"
+                return f"ba{tope}[acodec!~='^(flac|alac|wav|aiff|pcm)']/ba{tope}/wa/b"
             # Para un MP3 no hace falta bajar el WAV original de 70 MB y
             # convertirlo: si hay un origen comprimido, se usa ese. En Audius,
             # su MP3 a 320 pesa una séptima parte y se copia sin reconvertir.

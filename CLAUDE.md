@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Proyecto académico, local. No se despliega, no se distribuye y no lleva inicio de sesión ni cookies
 (decisión explícita del autor). Toda la interfaz es de consola; no añadas GUI. La app del móvil (`movil/`)
-es aparte: no tiene cuentas de usuario, pero sí un código de acceso que se valida contra Supabase (ver abajo).
+es aparte y tampoco tiene cuentas de usuario ni código de acceso (se probó uno con Supabase y se retiró; ver abajo).
 
 ## Comandos
 
@@ -203,27 +203,26 @@ Python del sistema), `descargador/__main__.py` y el script `descargar` de [pypro
   si el fallo es del codificador se prueba el siguiente, y si es del grafo (`FALLOS_DE_FILTRO`) se repite sin
   onda ni movimiento. Se guarda en `Pictures/Tumbao`, con las tarjetas: `Movies/Tumbao` es carpeta de la biblioteca
   y `mudarVideosADcim` se lo llevaría a DCIM.
-- **El acceso a la app es un código, no una cuenta** (`acceso.dart`, `supabase/accesos.sql`). La función
-  `validar_acceso(codigo, telefono)` de Supabase (proyecto `rqudigxjjjtscuvmpjrv`) dice si el código existe, está
-  `activo` y es de ese teléfono (el primero que lo usa se lo queda; `dispositivo` en blanco lo libera). Las
-  tablas tienen RLS y ni un permiso para la clave pública: lo único que se puede hacer con ella es llamar a esa
-  función, así que **la clave publishable va en el código** (no es un secreto) y la de servicio no va nunca. Los
-  códigos los maneja el dueño en el Table Editor. Plazos desde la última validación: pasados 7 días no se busca ni
-  se baja (`_conAcceso` en `Nucleo._pedir`: buscar, importarLista, descargar, calidad), pasados 30 no abre. Con red
-  se renueva solo; **si el servidor no contesta (503, pausado, sin red) nunca se bloquea a nadie**, solo cuenta lo
-  ya dicho. Atrasar el reloj no alarga los plazos (`visto`). La puerta solo se enciende en `main`
-  (`Acceso.exigir = true`): las pruebas y la consola no la ven. Un proyecto gratis de Supabase se pausa tras una
-  semana sin actividad: por eso `.github/workflows/mantener-supabase.yml` llama cada día a `latido()` (escribe de
-  verdad en la base) y **vive en `main`**, la rama por defecto, que es la única desde la que corren los flujos
-  programados. `uso_codigos` guarda 90 días de validaciones (versión de la app e IP) y la vista `resumen_accesos`
-  (Table Editor) las resume; `redes_7d` alto es una pista de código compartido, no una prueba. La app comprueba
-  que su firma sea la de la clave de depuración del PC (`Acceso.firmasValidas`, huella SHA-256 del certificado de
-  `DEBUG_KEYSTORE`): **si algún día se cambia esa clave hay que cambiar la huella aquí o la app se cierra sola**.
-  **Nunca se inventa el id del teléfono**: el motor de Flutter también arranca sin la pantalla (reproductor en
-  segundo plano) y entonces el canal con Android no existe y `idDispositivo` sale vacío; con un id al azar el
-  servidor decía «otro teléfono» y la app borraba el código del dueño. Sin id no se pregunta ni se castiga. Y un
-  «no» del servidor bloquea (`_rechazar`) pero **no borra el código**: se reintenta solo al reabrir o con el botón.
-  Es un freno contra el reempaquetado, no una cerradura. El SQL está en `supabase/accesos.sql` y `accesos_v2.sql`.
+- **El código de acceso se retiró de la app** (diciembre de 2026): pedía el código de nuevo, sobre todo sin
+  internet, y eso molestaba más de lo que protegía (a quien descompila el APK no lo frena). No queda nada en
+  `movil/lib`. Siguen vivos fuera de la app, y se pueden apagar: el proyecto de Supabase `rqudigxjjjtscuvmpjrv`
+  (tablas `accesos`, `uso_codigos`, `intentos_acceso`, `latido_servicio`; el SQL está en `supabase/`), el flujo
+  `mantener-supabase.yml` **de la rama `main`** (llama cada día a `latido()`) y el token de cuenta de Supabase
+  que se le dio a Claude. Si algún día vuelve algo parecido, que sea sin pedir el código cada vez: un id de teléfono
+  que **nunca se inventa** (el motor de Flutter arranca también sin la pantalla y el canal con Android no existe
+  entonces) y un «no» del servidor que no borre lo guardado.
+- **Con datos móviles se puede bajar con menos calidad** (`calidad_con_datos.dart`, ajuste «Ahorrar datos al
+  bajar», apagado de fábrica). `Nucleo.descargar` mira la red solo si el ajuste está encendido y, en audio y sin
+  wifi, manda `topeKbps` = 96: el núcleo lo traduce a `max_audio_kbps` y `_seleccion_formato` elige lo mejor que
+  quepa (en YouTube, el Opus de ~70 en vez del de ~127) o, si nada cabe, lo más flaco (`wa`). No toca un destino sin
+  pérdida ni el video. La calidad que se apunta es la que llegó, no el tope. En la consola es `--tope-kbps` y la
+  acción «Tope» del menú.
+- **Importar música propia** (botón de la biblioteca → `Nucleo.importarMusica`): el selector del sistema
+  (`ACTION_OPEN_DOCUMENT`, sin permisos) copia lo elegido a `Music/Tumbao` y salta lo que ya está con ese nombre.
+  La calidad la lee Python del archivo (`calidad_de_archivo`: FLAC y WAV de su cabecera, el resto con mutagen) y
+  se apunta con `anotarCalidad`, así que un FLAC propio sale con su sello real y con su «Hi-Res» si lo es. Lo que no
+  se sabe medir se queda **sin** etiqueta, nunca con una inventada. La biblioteca solo lista `Music/Tumbao` y
+  `Music/Descargador`: lo que no se importe no aparece.
 - **Tema «Ónix»: el acento es blanco.** El color lo ponen las portadas; en `tema.dart` todo es gris neutro y
   el dorado (`Tema.oro`) es solo para el sello de calidad. Por eso lo que suena no se marca con color sino con
   un icono (`graphic_eq`), y encima del acento va siempre `Tema.tinta`: un `Switch` con `activeThumbColor:

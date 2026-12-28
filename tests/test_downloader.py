@@ -79,6 +79,7 @@ from descargador.infrastructure import (
     calidad_audius,
     calidad_commons,
     calidad_de,
+    calidad_de_archivo,
     calidad_jamendo,
     candidatas_portada,
     clave_jamendo,
@@ -155,6 +156,12 @@ class OptionTests(unittest.TestCase):
     def test_rejects_inverted_section(self):
         with self.assertRaises(DownloadError):
             DownloadOptions(section=(120.0, 30.0))
+
+    def test_el_tope_de_audio_tiene_que_ser_positivo(self):
+        for tope in (0, -96):
+            with self.subTest(tope=tope), self.assertRaises(DownloadError):
+                DownloadOptions(max_audio_kbps=tope)
+        self.assertEqual(DownloadOptions(max_audio_kbps=96).max_audio_kbps, 96)
 
     def test_parses_timestamps(self):
         self.assertEqual(parse_timestamp("90"), 90)
@@ -811,6 +818,65 @@ class MiniaturasGrandesTests(unittest.TestCase):
         self.assertEqual(urls.count(f"{vi}/oar2.jpg"), 1)
 
 
+class PuenteCalidadTests(unittest.TestCase):
+    """El tope de datos y la calidad de la musica propia, en el puente del móvil."""
+
+    puente: ClassVar[types.ModuleType]
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+
+        ruta = Path("movil/android/app/src/main/python/puente.py")
+        spec = importlib.util.spec_from_file_location("puente_calidad", ruta)
+        assert spec and spec.loader
+        cls.puente = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.puente)
+
+    def _opciones_de(self, **pedido) -> DownloadOptions:
+        """Las opciones con las que descargar() llama al caso de uso."""
+        pedidas: list[DownloadOptions] = []
+
+        class Falso:
+            def __init__(self, _motor):
+                pass
+
+            def execute(self, _url, _destino, opciones):
+                pedidas.append(opciones)
+                return types.SimpleNamespace(files=(), quality=None)
+
+        with patch.object(self.puente, "DownloadVideo", Falso), patch.object(self.puente, "YtDlpDownloader"):
+            crudo = self.puente.descargar("https://example.com/v", "/tmp/x", **{
+                "solo_audio": True, "calidad": 0, "formato_audio": "best", **pedido})
+        self.assertTrue(json.loads(crudo)["ok"], crudo)
+        return pedidas[0]
+
+    def test_el_tope_llega_a_las_opciones_de_la_descarga_de_audio(self):
+        self.assertEqual(self._opciones_de(tope_kbps=96).max_audio_kbps, 96)
+        self.assertIsNone(self._opciones_de(tope_kbps=0).max_audio_kbps, "0 es sin tope")
+        self.assertIsNone(self._opciones_de().max_audio_kbps, "sin pedirlo no hay tope")
+
+    def test_en_video_el_tope_no_cuenta(self):
+        self.assertIsNone(self._opciones_de(solo_audio=False, calidad=720, tope_kbps=96).max_audio_kbps)
+
+    def test_leer_calidad_de_un_flac_propio(self):
+        carpeta = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, carpeta, ignore_errors=True)
+        archivo = carpeta / "Mi disco - Tema.flac"
+        archivo.write_bytes(CabeceraTests._flac(96000, 24))
+        datos = json.loads(self.puente.leer_calidad(str(archivo)))
+        self.assertEqual(datos["calidad"], {"codec": "flac", "kbps": None, "hz": 96000, "bits": 24,
+                                            "sinPerdida": True})
+
+    def test_leer_calidad_nunca_lanza_y_lo_que_no_se_sabe_queda_vacio(self):
+        with patch.object(self.puente, "calidad_de_archivo", side_effect=OSError("disco roto")):
+            datos = json.loads(self.puente.leer_calidad("/no/importa"))
+        self.assertFalse(datos["ok"])
+        self.assertIn("OSError", datos["error"])
+        with patch.object(self.puente, "calidad_de_archivo", return_value=None):
+            self.assertEqual(json.loads(self.puente.leer_calidad("/x.mp3")), {"ok": True, "calidad": None})
+
+
 class PuentePortadasTests(unittest.TestCase):
     """La portada oficial en el puente del móvil: nunca tumba nada."""
 
@@ -1228,6 +1294,39 @@ class FormatoVerticalTests(unittest.TestCase):
         seleccion = YtDlpDownloader._seleccion_formato(DownloadOptions(audio_only=True))
         self.assertTrue(seleccion.endswith("/ba/b"))
 
+    def test_el_tope_de_audio_elige_lo_mejor_que_quepa_y_si_no_lo_mas_flaco(self):
+        seleccion = YtDlpDownloader._seleccion_formato(DownloadOptions(audio_only=True, max_audio_kbps=96))
+        self.assertEqual(
+            seleccion,
+            "ba[abr<=?96][acodec!~='^(flac|alac|wav|aiff|pcm)']/ba[abr<=?96]/wa/b",
+        )
+        # Pedir un destino sin pérdida es pedir lo mejor: el tope no pinta nada.
+        self.assertEqual(
+            YtDlpDownloader._seleccion_formato(
+                DownloadOptions(audio_only=True, audio_format="flac", max_audio_kbps=96)),
+            "ba/b",
+        )
+        # Y en video no aplica.
+        self.assertEqual(YtDlpDownloader._seleccion_formato(DownloadOptions(max_audio_kbps=96)), "bv*+ba/b")
+
+    def test_el_tope_se_traduce_a_un_selector_que_yt_dlp_entiende(self):
+        import yt_dlp
+
+        selector = yt_dlp.YoutubeDL({"quiet": True}).build_format_selector(
+            YtDlpDownloader._seleccion_formato(DownloadOptions(audio_only=True, max_audio_kbps=96)))
+        # yt-dlp da por sentado que la lista va de peor a mejor, como la de YouTube.
+        formatos = [
+            {"format_id": "249", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 50.0},
+            {"format_id": "250", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 70.0},
+            {"format_id": "251", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 127.0},
+        ]
+        elegidos = list(selector({"formats": formatos, "incomplete_formats": False}))
+        self.assertEqual([f["format_id"] for f in elegidos], ["250"], "lo mejor que cabe en 96")
+        # Si nada cabe, lo mas flaco.
+        solo_grandes = [dict(f, abr=f["abr"] + 100) for f in formatos]
+        elegidos = list(selector({"formats": solo_grandes, "incomplete_formats": False}))
+        self.assertEqual([f["format_id"] for f in elegidos], ["249"])
+
     def test_la_portada_oficial_solo_se_busca_para_youtube(self):
         self.assertTrue(necesita_portada_oficial("https://www.youtube.com/watch?v=abc"))
         self.assertTrue(necesita_portada_oficial("https://music.youtube.com/watch?v=abc"))
@@ -1368,6 +1467,25 @@ class NormalizarTests(unittest.TestCase):
             with self.subTest(formato=formato):
                 opciones = DownloadOptions(audio_only=True, normalize=True, audio_format=formato)
                 self.assertTrue(opciones.normalize)
+
+    def test_el_tope_de_audio_esta_en_la_bandera_el_menu_y_el_resumen(self):
+        args = crear_parser().parse_args(["https://example.com/v", "-a", "--tope-kbps", "96"])
+        self.assertEqual(construir_opciones(args).max_audio_kbps, 96)
+        self.assertIsNone(construir_opciones(crear_parser().parse_args(["https://example.com/v"])).max_audio_kbps)
+        self.assertIn("Tope", [nombre for nombre, _ in acciones_ajustes(audio=True)])
+        self.assertNotIn("Tope", [nombre for nombre, _ in acciones_ajustes(audio=False)])
+        con_tope = DownloadOptions(audio_only=True, max_audio_kbps=96)
+        resumen = " ".join(describir_ajustes(con_tope, Path("d"), audio=True))
+        self.assertIn("hasta 96 kb/s", resumen)
+
+        accion = dict(acciones_ajustes(audio=True))["Tope"]
+        base = DownloadOptions(audio_only=True)
+        for escrito, esperado in (("96", 96), ("0", None), ("", None), ("mucho", None)):
+            with self.subTest(escrito=escrito), patch("builtins.input", return_value=escrito), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(accion(base, Path("d"))[0].max_audio_kbps, esperado)
+        with patch("builtins.input", return_value="0"):
+            self.assertIsNone(accion(con_tope, Path("d"))[0].max_audio_kbps)
 
     def test_el_menu_de_audio_ofrece_igualar_el_volumen(self):
         # Si no está en el menú, la opción solo existiría para quien use
@@ -2700,6 +2818,60 @@ class CabeceraTests(unittest.TestCase):
         ruta = self._escribir(self._flac(96000, 24))
         calidad = YtDlpDownloader._calidad_bajada({"acodec": "flac", "ext": "flac"}, (ruta,))
         self.assertEqual(calidad, AudioQuality("flac", None, 96000, 24))
+
+
+class CalidadDeArchivoTests(unittest.TestCase):
+    """La calidad de un archivo propio, sin saber de donde salio."""
+
+    _escribir = CabeceraTests._escribir
+    _flac = staticmethod(CabeceraTests._flac)
+
+    @staticmethod
+    def _con_mutagen(clase: str, **info):
+        """Un mutagen de mentira que devuelve un archivo de la [clase] dada."""
+        archivo = type(clase, (), {})()
+        archivo.info = types.SimpleNamespace(**info)
+        return patch.dict("sys.modules", {"mutagen": types.SimpleNamespace(File=lambda ruta: archivo)})
+
+    def test_un_flac_dice_su_frecuencia_y_sus_bits_sin_necesitar_nada_mas(self):
+        ruta = self._escribir(self._flac(96000, 24))
+        with patch.dict("sys.modules", {"mutagen": None}):
+            self.assertEqual(calidad_de_archivo(ruta), AudioQuality("flac", None, 96000, 24))
+
+    def test_un_wav_de_cd(self):
+        fmt = (1).to_bytes(2, "little") + (2).to_bytes(2, "little") + (44100).to_bytes(4, "little")
+        fmt += (176400).to_bytes(4, "little") + (4).to_bytes(2, "little") + (16).to_bytes(2, "little")
+        datos = b"RIFF" + (36).to_bytes(4, "little") + b"WAVE" + b"fmt " + (16).to_bytes(4, "little") + fmt
+        self.assertEqual(calidad_de_archivo(self._escribir(datos)), AudioQuality("wav", None, 44100, 16))
+
+    def test_un_mp3_dice_su_bitrate_redondeado(self):
+        ruta = self._escribir(b"ID3\x04" + bytes(100))
+        with self._con_mutagen("MP3", sample_rate=44100, bitrate=319_812):
+            self.assertEqual(calidad_de_archivo(ruta), AudioQuality("mp3", 319.8, 44100, None))
+
+    def test_un_m4a_es_aac_salvo_que_sea_alac(self):
+        ruta = self._escribir(bytes(64))
+        with self._con_mutagen("MP4", codec="mp4a.40.2", sample_rate=44100, bitrate=256_000):
+            self.assertEqual(calidad_de_archivo(ruta), AudioQuality("aac", 256.0, 44100, None))
+        with self._con_mutagen("MP4", codec="alac", sample_rate=96000, bitrate=2_300_000, bits_per_sample=24):
+            self.assertEqual(calidad_de_archivo(ruta), AudioQuality("alac", None, 96000, 24))
+
+    def test_opus_y_vorbis(self):
+        ruta = self._escribir(bytes(64))
+        with self._con_mutagen("OggOpus", sample_rate=48000, bitrate=128_000):
+            self.assertEqual(calidad_de_archivo(ruta), AudioQuality("opus", 128.0, 48000, None))
+        with self._con_mutagen("OggVorbis", sample_rate=44100, bitrate=0):
+            self.assertEqual(calidad_de_archivo(ruta), AudioQuality("vorbis", None, 44100, None))
+
+    def test_lo_que_no_se_sabe_medir_se_queda_sin_etiqueta(self):
+        ruta = self._escribir(bytes(64))
+        with self._con_mutagen("WavPack", sample_rate=44100, bitrate=900_000):
+            self.assertIsNone(calidad_de_archivo(ruta))
+        with patch.dict("sys.modules", {"mutagen": types.SimpleNamespace(File=lambda r: None)}):
+            self.assertIsNone(calidad_de_archivo(ruta))
+        with patch.dict("sys.modules", {"mutagen": None}):  # sin mutagen
+            self.assertIsNone(calidad_de_archivo(ruta))
+        self.assertIsNone(calidad_de_archivo(ruta.parent / "no_existe.mp3"))
 
 
 class ExtensionMiniaturaTests(unittest.TestCase):

@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
 import android.util.Rational
@@ -145,6 +146,7 @@ class MainActivity : AudioServiceActivity() {
                             etiquetasLimpias = llamada.argument<Boolean>("etiquetasLimpias") ?: true,
                             portadaOficial = llamada.argument<Boolean>("portadaOficial") ?: true,
                             porCapitulos = llamada.argument<Boolean>("porCapitulos") ?: false,
+                            topeKbps = llamada.argument<Int>("topeKbps") ?: 0,
                             avisar = llamada.argument<Boolean>("avisar") ?: true,
                         )
                         enHilo(respuesta) { puente -> descargar(puente, ajustes) }
@@ -268,6 +270,7 @@ class MainActivity : AudioServiceActivity() {
                         enHiloSuelto(respuesta) { guardarCopia(nombre, contenido) }
                     }
                     "abrirCopia" -> abrirCopia(respuesta)
+                    "importarMusica" -> importarMusica(respuesta)
                     "guardarLista" -> {
                         val nombre = llamada.argument<String>("nombre").orEmpty()
                         val contenido = llamada.argument<String>("contenido").orEmpty()
@@ -275,8 +278,6 @@ class MainActivity : AudioServiceActivity() {
                     }
                     "redSinLimite" -> respuesta.success(redSinLimite())
                     "estaCargando" -> respuesta.success(estaCargando())
-                    "idDispositivo" -> respuesta.success(idDispositivo())
-                    "firmaDeLaApp" -> respuesta.success(firmaDeLaApp())
                     "versionApp" -> respuesta.success(versionApp())
                     "abrirEnlace" -> respuesta.success(
                         abrirEnlace(llamada.argument<String>("url").orEmpty()),
@@ -365,6 +366,8 @@ class MainActivity : AudioServiceActivity() {
         val portadaOficial: Boolean,
         /** Parte un album o un mix en una pista por capitulo. */
         val porCapitulos: Boolean,
+        /** Tope de kb/s del audio de origen (datos moviles); 0 es sin tope. */
+        val topeKbps: Int,
         /** En un lote solo avisa la ultima, o saldrian cientos de avisos. */
         val avisar: Boolean,
     )
@@ -839,6 +842,125 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
+    /** La respuesta pendiente mientras el usuario elige musica propia que importar. */
+    private var importacionPedida: MethodChannel.Result? = null
+
+    /**
+     * Deja elegir musica propia (FLAC, ALAC, MP3...) con el selector del sistema.
+     *
+     * No pide permisos: el selector le da a la app solo lo que el usuario
+     * toca. Lo elegido se copia a la biblioteca de Tumbao (ver [alElegirMusica]).
+     */
+    private fun importarMusica(respuesta: MethodChannel.Result) {
+        importacionPedida?.success(cancelado())
+        importacionPedida = respuesta
+        val pedir = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "audio/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(pedir, PEDIR_MUSICA)
+        } catch (error: Exception) {
+            importacionPedida = null
+            respuesta.success(fallo("No hay donde elegir archivos en este telefono."))
+        }
+    }
+
+    /**
+     * Copia cada archivo elegido a Music/Tumbao y dice de que calidad es.
+     *
+     * La calidad la lee Python del propio archivo (FLAC y WAV, de su cabecera;
+     * el resto con mutagen): nadie sabe de donde salio la musica propia, pero el
+     * archivo si dice que es. Lo que ya esta en la biblioteca con ese nombre se
+     * salta, y lo que falla no tumba al resto.
+     */
+    private fun alElegirMusica(resultado: Int, datos: Intent?) {
+        val respuesta = importacionPedida ?: return
+        importacionPedida = null
+        val elegidos = mutableListOf<Uri>()
+        datos?.clipData?.let { clip -> for (i in 0 until clip.itemCount) elegidos.add(clip.getItemAt(i).uri) }
+        datos?.data?.let { if (elegidos.isEmpty()) elegidos.add(it) }
+        if (resultado != Activity.RESULT_OK || elegidos.isEmpty()) {
+            respuesta.success(cancelado())
+            return
+        }
+        thread {
+            val salida = try {
+                val puente = Python.getInstance().getModule("puente")
+                val importados = JSONArray()
+                var repetidos = 0
+                var fallidos = 0
+                for (uri in elegidos) {
+                    try {
+                        val nombre = nombreDeArchivo(uri) ?: "musica-${System.currentTimeMillis()}"
+                        if (estaEnLaBiblioteca(nombre)) {
+                            repetidos++
+                            continue
+                        }
+                        val temporal = File(cacheDir, "importar_${System.nanoTime()}_${nombre.replace('/', '_')}")
+                        try {
+                            val copiado = contentResolver.openInputStream(uri)?.use { origen ->
+                                temporal.outputStream().use { destino -> origen.copyTo(destino) }
+                            }
+                            if (copiado == null) throw IllegalStateException("No se pudo leer $nombre")
+                            val calidad = try {
+                                JSONObject(puente.callAttr("leer_calidad", temporal.absolutePath).toString())
+                                    .optJSONObject("calidad")
+                            } catch (error: Throwable) {
+                                null
+                            }
+                            // exportarABiblioteca la copia a Music/Tumbao y borra el temporal.
+                            val destino = exportarABiblioteca(temporal, true)
+                            if (destino == null) {
+                                fallidos++
+                            } else {
+                                importados.put(
+                                    JSONObject()
+                                        .put("uri", destino)
+                                        .put("nombre", nombre)
+                                        .put("calidad", calidad ?: JSONObject.NULL),
+                                )
+                            }
+                        } finally {
+                            temporal.delete()
+                        }
+                    } catch (error: Throwable) {
+                        fallidos++
+                    }
+                }
+                JSONObject().put("ok", true).put("importados", importados)
+                    .put("repetidos", repetidos).put("fallidos", fallidos).toString()
+            } catch (error: Throwable) {
+                fallo("No se pudo importar la musica: ${error.message}")
+            }
+            runOnUiThread { respuesta.success(salida) }
+        }
+    }
+
+    /** El nombre con el que el usuario ve el archivo elegido en el selector. */
+    private fun nombreDeArchivo(uri: Uri): String? = try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    } catch (error: Throwable) {
+        null
+    }
+
+    /** Si Music/Tumbao ya tiene un audio con ese nombre: importar dos veces no duplica. */
+    private fun estaEnLaBiblioteca(nombre: String): Boolean = try {
+        contentResolver.query(
+            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+            arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
+            arrayOf(nombre, "${CARPETAS_AUDIO.first()}/%"),
+            null,
+        )?.use { it.count > 0 } ?: false
+    } catch (error: Throwable) {
+        false
+    }
+
     /** La respuesta pendiente mientras el usuario elige el archivo de la copia. */
     private var copiaPedida: MethodChannel.Result? = null
 
@@ -868,6 +990,10 @@ class MainActivity : AudioServiceActivity() {
     override fun onActivityResult(peticion: Int, resultado: Int, datos: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(peticion, resultado, datos)
+        if (peticion == PEDIR_MUSICA) {
+            alElegirMusica(resultado, datos)
+            return
+        }
         if (peticion != PEDIR_COPIA) return
         val respuesta = copiaPedida ?: return
         copiaPedida = null
@@ -903,51 +1029,6 @@ class MainActivity : AudioServiceActivity() {
     private fun estaCargando(): Boolean {
         val bateria = getSystemService(android.os.BatteryManager::class.java) ?: return true
         return bateria.isCharging
-    }
-
-    /**
-     * Que telefono es, para el control de acceso: el ANDROID_ID resumido con
-     * SHA-256, que no cambia al reinstalar la app (mientras la firma sea la
-     * misma). Se manda el resumen y no el id.
-     */
-    private fun idDispositivo(): String = try {
-        val id = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: ""
-        if (id.isEmpty()) {
-            ""
-        } else {
-            java.security.MessageDigest.getInstance("SHA-256")
-                .digest("tumbao:$id".toByteArray())
-                .joinToString("") { "%02x".format(it) }
-        }
-    } catch (error: Exception) {
-        ""
-    }
-
-    /**
-     * Con que certificado esta firmada esta app (SHA-256, en mayusculas y sin
-     * separadores). Una copia reempaquetada se firma con otra clave y aqui sale
-     * otra huella; Dart la compara con la tuya (ver acceso.dart). Vacio si
-     * Android no la da.
-     */
-    @Suppress("DEPRECATION")
-    private fun firmaDeLaApp(): String = try {
-        val firmas = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val info = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo
-            if (info == null) null
-            else if (info.hasMultipleSigners()) info.apkContentsSigners else info.signingCertificateHistory
-        } else {
-            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES).signatures
-        }
-        val primera = firmas?.firstOrNull()
-        if (primera == null) {
-            ""
-        } else {
-            java.security.MessageDigest.getInstance("SHA-256")
-                .digest(primera.toByteArray())
-                .joinToString("") { "%02X".format(it) }
-        }
-    } catch (error: Exception) {
-        ""
     }
 
     private fun versionApp(): String = try {
@@ -1470,6 +1551,7 @@ class MainActivity : AudioServiceActivity() {
             nativo,
             ajustes.portadaOficial,
             ajustes.porCapitulos,
+            ajustes.topeKbps,
         ).toString()
 
     /** Si el fallo huele a que la web sirvio un muro en vez de la pagina. */
@@ -1615,6 +1697,7 @@ class MainActivity : AudioServiceActivity() {
 
         /** Codigo de la peticion al selector de archivos de la copia. */
         const val PEDIR_COPIA = 4107
+        const val PEDIR_MUSICA = 4108
 
         /** Tipos que MimeTypeMap no siempre sabe y el formato Original produce. */
         val TIPOS_PROPIOS = mapOf("opus" to "audio/ogg", "m4a" to "audio/mp4")

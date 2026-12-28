@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'calidad_con_datos.dart';
 import 'copia_seguridad.dart';
 import 'dialogos.dart';
 import 'hoja_ecualizador.dart';
@@ -38,6 +39,7 @@ class _PantallaAjustesState extends State<PantallaAjustes> {
   void initState() {
     super.initState();
     unawaited(_suscripciones.cargar());
+    unawaited(CalidadConDatos.instancia.cargar());
   }
 
   Future<void> _hacerCopia() async {
@@ -204,6 +206,20 @@ class _PantallaAjustesState extends State<PantallaAjustes> {
               ),
               trailing: const Icon(Icons.chevron_right_rounded),
               onTap: () => abrirDj(context),
+            ),
+          ),
+          const _Titulo('DESCARGAS'),
+          ListenableBuilder(
+            listenable: CalidadConDatos.instancia,
+            builder: (BuildContext context, _) => SwitchListTile(
+              value: CalidadConDatos.instancia.ahorrar,
+              onChanged: CalidadConDatos.instancia.ponerAhorrar,
+              secondary: const Icon(Icons.data_saver_on_rounded),
+              title: const Text('Ahorrar datos al bajar'),
+              subtitle: const Text(
+                'Con datos moviles baja el audio con menos calidad (hasta ${CalidadConDatos.tope} kb/s). '
+                'Con wifi siempre baja lo mejor.',
+              ),
             ),
           ),
           const _Titulo('LISTAS QUE SIGUES'),

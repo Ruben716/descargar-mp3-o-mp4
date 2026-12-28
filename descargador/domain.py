@@ -129,6 +129,11 @@ class DownloadOptions:
     #: Parte un álbum o un mix entero en una pista por capítulo. Solo audio:
     #: un vídeo partido en trozos no le sirve a nadie.
     split_chapters: bool = False
+    #: Tope de bitrate del audio de origen, en kb/s: para bajar poco con datos
+    #: móviles. Se elige lo mejor que quepa (en YouTube, el Opus de unos 70 en
+    #: vez del de 127) y, si nada cabe, lo más flaco que haya. No toca un destino
+    #: sin pérdida (si pides FLAC, es que quieres FLAC) ni el video.
+    max_audio_kbps: int | None = None
 
     def __post_init__(self):
         if self.quality is not None and self.quality <= 0:
@@ -137,6 +142,8 @@ class DownloadOptions:
             opciones = ", ".join(AUDIO_FORMATS)
             raise DownloadError(
                 f"Formato de audio no admitido: {self.audio_format!r}. Elige entre {opciones}.")
+        if self.max_audio_kbps is not None and self.max_audio_kbps <= 0:
+            raise DownloadError("El tope del audio se indica en kb/s, mayor que cero, por ejemplo 96.")
         if not self.audio_bitrate.isdigit():
             raise DownloadError("El bitrate se indica en kb/s, por ejemplo 192.")
         if self.section is not None:
