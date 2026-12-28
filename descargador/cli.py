@@ -101,6 +101,8 @@ def describir_ajustes(opciones: DownloadOptions, destino: Path, audio: bool) -> 
     lineas = []
     if audio:
         lineas.append(f"  Formato:      {opciones.audio_format} a {opciones.audio_bitrate} kb/s")
+        tope = f"hasta {opciones.max_audio_kbps} kb/s" if opciones.max_audio_kbps else "el mejor que haya"
+        lineas.append(f"  Origen:       {tope}")
         lineas.append(f"  Volumen:      {'se iguala' if opciones.normalize else 'tal cual'}")
         capitulos = "una pista por capítulo" if opciones.split_chapters else "todo junto"
         lineas.append(f"  Capítulos:    {capitulos}")
@@ -171,6 +173,16 @@ def _cambiar_bitrate(opciones: DownloadOptions, destino: Path):
     return opciones, destino
 
 
+def _cambiar_tope(opciones: DownloadOptions, destino: Path):
+    texto = input("  Tope del origen en kb/s (96, por ejemplo), 0 para quitar o Enter: ").strip()
+    if not texto:
+        return opciones, destino
+    if texto.isdigit():
+        return replace(opciones, max_audio_kbps=int(texto) or None), destino
+    print("  Valor inválido; se mantiene el ajuste actual.")
+    return opciones, destino
+
+
 def _cambiar_carpeta(opciones: DownloadOptions, destino: Path):
     texto = input(f"  Carpeta de destino o Enter para {destino}: ").strip().strip('"')
     return opciones, Path(texto) if texto else destino
@@ -208,7 +220,8 @@ def acciones_ajustes(audio: bool) -> list[tuple[str, Ajuste]]:
     comunes: list[tuple[str, Ajuste]]
     if audio:
         comunes = [("Formato", _cambiar_formato_audio), ("Calidad", _cambiar_bitrate),
-                   ("Volumen", _alternar_normalizar), ("Capítulos", _alternar_capitulos)]
+                   ("Tope", _cambiar_tope), ("Volumen", _alternar_normalizar),
+                   ("Capítulos", _alternar_capitulos)]
     else:
         comunes = [("Calidad", _cambiar_calidad), ("Subtítulos", _cambiar_subtitulos),
                    ("Patrocinios", _alternar_patrocinios)]
@@ -265,6 +278,7 @@ def construir_opciones(args) -> DownloadOptions:
         clean_tags=args.etiquetas_limpias,
         split_chapters=args.capitulos,
         use_archive=args.registro,
+        max_audio_kbps=args.tope_kbps,
     )
 
 
@@ -280,6 +294,9 @@ def crear_parser() -> argparse.ArgumentParser:
                         help="Códec de audio (predeterminado: mp3)")
     parser.add_argument("--bitrate", type=int, default=192,
                         help="Calidad del audio en kb/s (predeterminado: 192)")
+    parser.add_argument("--tope-kbps", type=int, metavar="KBPS",
+                        help="con --audio, no bajar el origen por encima de estos kb/s (por ejemplo 96, "
+                             "para gastar menos datos)")
     parser.add_argument("--subs", nargs="?", const="es,en", metavar="IDIOMAS",
                         help="Descargar e incrustar subtítulos (predeterminado: es,en)")
     parser.add_argument("--seccion", metavar="INICIO-FIN",

@@ -6,8 +6,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
-import 'acceso.dart';
 import 'calidad.dart';
+import 'calidad_con_datos.dart';
 import 'formato.dart';
 import 'salida_audio.dart';
 
@@ -20,17 +20,10 @@ class Nucleo {
 
   static const MethodChannel _canal = MethodChannel('com.ruben.descargador/nucleo');
 
-  /// Lo que usa internet para buscar y bajar: pide el acceso al dia (ver
-  /// acceso.dart). Escuchar lo que ya esta en el telefono no lo necesita.
-  static const Set<String> _conAcceso = <String>{'buscar', 'importarLista', 'descargar', 'calidad'};
-
   static Future<Map<String, dynamic>> _pedir(
     String metodo, [
     Map<String, dynamic>? argumentos,
   ]) async {
-    if (_conAcceso.contains(metodo) && !await Acceso.instancia.permiteDescargar()) {
-      throw const ErrorNucleo(Acceso.sinDescargasMensaje);
-    }
     final String crudo = await _canal.invokeMethod(metodo, argumentos) ?? '{}';
     final Map<String, dynamic> datos = jsonDecode(crudo) as Map<String, dynamic>;
     if (datos.containsKey('ok') && datos['ok'] != true) {
@@ -78,8 +71,12 @@ class Nucleo {
     Ajustes ajustes, {
     bool avisar = true,
   }) async {
+    // Con datos moviles y el ahorro encendido, el audio baja con tope.
+    final Ajustes real = ajustes.soloAudio && await CalidadConDatos.instancia.aplica(redSinLimite)
+        ? ajustes.copiar(topeKbps: CalidadConDatos.tope)
+        : ajustes;
     final Map<String, dynamic> datos = await _pedir('descargar', <String, dynamic>{
-      ...ajustes.aMapa(),
+      ...real.aMapa(),
       'avisar': avisar,
     });
     return (
@@ -269,6 +266,29 @@ class Nucleo {
     return (lrc: lrc, texto: texto, fuente: datos['fuente']?.toString() ?? '', completa: datos['completa'] != false);
   }
 
+  /// Deja elegir musica propia (FLAC, ALAC, MP3...) y la copia a la biblioteca.
+  ///
+  /// Cada una llega con su calidad real, leida del propio archivo (null si no
+  /// se sabe medir). null si el usuario se echo atras.
+  static Future<ImportacionMusica?> importarMusica() async {
+    final String crudo = await _canal.invokeMethod<String>('importarMusica') ?? '{}';
+    final Map<String, dynamic> datos = jsonDecode(crudo) as Map<String, dynamic>;
+    if (datos['cancelado'] == true) return null;
+    if (datos['ok'] != true) throw ErrorNucleo(datos['error']?.toString() ?? 'No se pudo importar la musica.');
+    return ImportacionMusica(
+      importados: <({String uri, String nombre, CalidadAudio? calidad})>[
+        for (final dynamic i in (datos['importados'] as List<dynamic>?) ?? <dynamic>[])
+          (
+            uri: (i as Map<String, dynamic>)['uri'].toString(),
+            nombre: i['nombre']?.toString() ?? '',
+            calidad: CalidadAudio.tal(i['calidad']),
+          ),
+      ],
+      repetidos: (datos['repetidos'] as num?)?.toInt() ?? 0,
+      fallidos: (datos['fallidos'] as num?)?.toInt() ?? 0,
+    );
+  }
+
   /// Guarda la copia de seguridad en Descargas/Tumbao. Devuelve donde quedo.
   static Future<String> guardarCopia(String nombre, String contenido) async {
     final Map<String, dynamic> datos = await _pedir(
@@ -313,25 +333,6 @@ class Nucleo {
       return await _canal.invokeMethod<bool>('estaCargando') ?? true;
     } catch (_) {
       return true;
-    }
-  }
-
-  /// Que telefono es, resumido (ver MainActivity.idDispositivo); vacio si no se sabe.
-  static Future<String> idDispositivo() async {
-    try {
-      return await _canal.invokeMethod<String>('idDispositivo') ?? '';
-    } catch (_) {
-      return '';
-    }
-  }
-
-  /// SHA-256 del certificado con el que esta firmada la app, en mayusculas y
-  /// sin separadores; vacio si Android no lo da.
-  static Future<String> firmaDeLaApp() async {
-    try {
-      return await _canal.invokeMethod<String>('firmaDeLaApp') ?? '';
-    } catch (_) {
-      return '';
     }
   }
 
@@ -589,6 +590,27 @@ class Nucleo {
 }
 
 /// Error del nucleo, con el registro del motor cuando lo hay.
+/// Lo que paso al importar musica propia.
+class ImportacionMusica {
+  const ImportacionMusica({required this.importados, required this.repetidos, required this.fallidos});
+
+  final List<({String uri, String nombre, CalidadAudio? calidad})> importados;
+
+  /// Los que ya estaban en la biblioteca con ese nombre: no se duplican.
+  final int repetidos;
+  final int fallidos;
+
+  /// Lo que se le dice al usuario: «3 importadas, 1 ya estaba».
+  String get resumen {
+    final List<String> partes = <String>[
+      if (importados.isNotEmpty) '${importados.length} ${importados.length == 1 ? 'cancion importada' : 'canciones importadas'}',
+      if (repetidos > 0) '$repetidos ya ${repetidos == 1 ? 'estaba' : 'estaban'}',
+      if (fallidos > 0) '$fallidos no se ${fallidos == 1 ? 'pudo' : 'pudieron'} copiar',
+    ];
+    return partes.isEmpty ? 'No se importo nada.' : partes.join(' · ');
+  }
+}
+
 class ErrorNucleo implements Exception {
   const ErrorNucleo(this.mensaje, [this.registro = const <String>[]]);
 
@@ -840,6 +862,7 @@ class Ajustes {
     this.etiquetasLimpias = true,
     this.portadaOficial = true,
     this.porCapitulos = false,
+    this.topeKbps = 0,
   });
 
   final String url;
@@ -868,6 +891,10 @@ class Ajustes {
   /// fragmento, vale para un video concreto y no se recuerda.
   final bool porCapitulos;
 
+  /// Tope de kb/s del audio de origen; 0 es sin tope. Lo pone [Nucleo.descargar]
+  /// al bajar con datos moviles (ver calidad_con_datos.dart), no el usuario.
+  final int topeKbps;
+
   Ajustes copiar({
     String? url,
     bool? soloAudio,
@@ -881,6 +908,7 @@ class Ajustes {
     bool? etiquetasLimpias,
     bool? portadaOficial,
     bool? porCapitulos,
+    int? topeKbps,
   }) =>
       Ajustes(
         url: url ?? this.url,
@@ -895,6 +923,7 @@ class Ajustes {
         etiquetasLimpias: etiquetasLimpias ?? this.etiquetasLimpias,
         portadaOficial: portadaOficial ?? this.portadaOficial,
         porCapitulos: porCapitulos ?? this.porCapitulos,
+        topeKbps: topeKbps ?? this.topeKbps,
       );
 
   Map<String, dynamic> aMapa() => <String, dynamic>{
@@ -916,5 +945,7 @@ class Ajustes {
         'portadaOficial': soloAudio && portadaOficial,
         // Con un trozo elegido no hay album que partir: el nucleo lo rechazaria.
         'porCapitulos': soloAudio && porCapitulos && fragmento.isEmpty,
+        // En video no hay audio suelto que limitar.
+        'topeKbps': soloAudio ? topeKbps : 0,
       };
 }

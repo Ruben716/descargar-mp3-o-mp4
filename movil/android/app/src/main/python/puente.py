@@ -27,6 +27,7 @@ from descargador.domain import (
 )
 from descargador.infrastructure import (
     YtDlpDownloader,
+    calidad_de_archivo,
     candidatas_portada,
     configurar_entorno,
     descargar_portada,
@@ -177,8 +178,12 @@ def descargar(url: str, carpeta: str, solo_audio: bool, calidad: int,
               fragmento: str = "", sin_patrocinios: bool = False,
               normalizar: bool = False, etiquetas_limpias: bool = True,
               cookies: str = "", nativo: bool = False,
-              portada_oficial: bool = True, por_capitulos: bool = False) -> str:
-    """Descarga de verdad. Devuelve las rutas obtenidas."""
+              portada_oficial: bool = True, por_capitulos: bool = False,
+              tope_kbps: int = 0) -> str:
+    """Descarga de verdad. Devuelve las rutas obtenidas.
+
+    [tope_kbps] > 0 limita el bitrate del origen (datos moviles); solo en audio.
+    """
     _AVANCE.clear()
     _AVANCE["status"] = "preparando"
     registro = _Registro()
@@ -200,6 +205,7 @@ def descargar(url: str, carpeta: str, solo_audio: bool, calidad: int,
             split_chapters=bool(por_capitulos) and bool(solo_audio) and not fragmento.strip(),
             # En el movil el contenedor importa: MKV o VP9 no se reproducen.
             prefer_mp4=True,
+            max_audio_kbps=int(tope_kbps) or None if solo_audio else None,
         )
         # Las cookies y la salida por Android solo llegan cuando Kotlin ya
         # choco con un muro anti-robots; en lo normal no se tocan.
@@ -234,6 +240,18 @@ def descargar(url: str, carpeta: str, solo_audio: bool, calidad: int,
         # salir por el camino de siempre.
         if nativo:
             _apagar_red_android()
+
+
+def leer_calidad(ruta: str) -> str:
+    """La calidad real de un archivo de audio propio (ver calidad_de_archivo).
+
+    «calidad» va vacia si no se sabe medir: la cancion se queda sin etiqueta
+    antes que con una inventada. Nunca lanza.
+    """
+    try:
+        return _respuesta({"ok": True, "calidad": _calidad_json(calidad_de_archivo(Path(ruta)))})
+    except Exception as exc:
+        return _respuesta({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
 
 def buscar(texto: str, limite: int, fuente: str = "youtube") -> str:

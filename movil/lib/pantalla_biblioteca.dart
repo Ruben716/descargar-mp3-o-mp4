@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'calidad.dart';
 import 'catalogo.dart';
 import 'dialogo_etiquetas.dart';
 import 'emisora.dart';
@@ -293,6 +294,35 @@ class PantallaBibliotecaState extends State<PantallaBiblioteca> {
     if (await editarEtiquetas(context, elemento)) await recargar();
   }
 
+  bool _importando = false;
+
+  /// Deja elegir musica propia (FLAC, ALAC, MP3...), la copia a la biblioteca y
+  /// apunta de que calidad es cada una, leida de su propio archivo.
+  Future<void> _importar() async {
+    if (_importando) return;
+    final ScaffoldMessengerState avisos = ScaffoldMessenger.of(context);
+    setState(() => _importando = true);
+    String? mensaje;
+    try {
+      final ImportacionMusica? hecho = await Nucleo.importarMusica();
+      if (hecho != null) {
+        for (final ({String uri, String nombre, CalidadAudio? calidad}) i in hecho.importados) {
+          final CalidadAudio? calidad = i.calidad;
+          if (calidad != null) await Catalogo.instancia.anotarCalidad(i.uri, calidad);
+        }
+        mensaje = hecho.resumen;
+        await recargar();
+      }
+    } catch (error) {
+      mensaje = error is ErrorNucleo ? error.mensaje : '$error';
+    } finally {
+      if (mounted) setState(() => _importando = false);
+    }
+    if (mensaje != null) {
+      avisos.showSnackBar(SnackBar(content: Text(mensaje), behavior: SnackBarBehavior.floating));
+    }
+  }
+
   Future<void> _mejorCalidad(Elemento elemento) async {
     final String? nueva = await buscarMejorCalidad(context, elemento);
     if (nueva != null) await recargar();
@@ -515,6 +545,13 @@ class PantallaBibliotecaState extends State<PantallaBiblioteca> {
                     : null,
               ),
             ),
+          ),
+          IconButton(
+            tooltip: 'Importar mi musica',
+            onPressed: _importando ? null : _importar,
+            icon: _importando
+                ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.library_add_rounded, color: Colors.white54),
           ),
           PopupMenuButton<Orden>(
             tooltip: 'Ordenar',

@@ -42,6 +42,7 @@ import 'package:descargador_movil/atajos.dart';
 import 'package:descargador_movil/main.dart';
 import 'package:descargador_movil/busqueda.dart';
 import 'package:descargador_movil/calidad.dart';
+import 'package:descargador_movil/calidad_con_datos.dart';
 import 'package:descargador_movil/catalogo.dart';
 import 'package:descargador_movil/control_descarga.dart';
 import 'package:descargador_movil/ecualizador.dart';
@@ -117,6 +118,7 @@ void main() {
 
   /// Lo que devuelve el selector de archivos al restaurar una copia.
   String? copiaElegida;
+  String? importacion;
   /// Lo que responde la comprobacion de calidad, por enlace. Por defecto, lo
   /// que da YouTube de verdad: Opus a 127 kb/s.
   Map<String, String> calidades = <String, String>{};
@@ -166,6 +168,7 @@ void main() {
     Descubre.instancia.reiniciar();
     DescargasInteligentes.instancia.reiniciar();
     Letras.reiniciar();
+    CalidadConDatos.instancia.reiniciar();
     // Sin animaciones sin fin: pumpAndSettle no acabaria nunca.
     Movimiento.bucles = false;
     tareasDeFondo = false;
@@ -175,6 +178,7 @@ void main() {
     redSinLimite = true;
     cargando = true;
     copiaElegida = null;
+    importacion = null;
     Nucleo.olvidarCaratulas();
     Paleta.vaciar();
     await Catalogo.instancia.usarEnMemoria();
@@ -194,6 +198,7 @@ void main() {
         'guardarLista' => '{"ok":true,"ruta":"Music/Tumbao/'
             '${(llamada.arguments as Map<dynamic, dynamic>)['nombre']}"}',
         'abrirCopia' => copiaElegida ?? '{"ok":false,"cancelado":true}',
+        'importarMusica' => importacion ?? '{"ok":false,"cancelado":true}',
         'redSinLimite' => redSinLimite,
         'estaCargando' => cargando,
         'versionApp' => '2.0.0',
@@ -1031,6 +1036,40 @@ void main() {
 
     expect(find.byType(FilaPista), findsOneWidget);
     expect(find.textContaining('Bailando'), findsWidgets);
+  });
+
+  testWidgets('importar musica propia la apunta con su calidad real y avisa', (WidgetTester tester) async {
+    biblioteca = _conCanciones;
+    importacion = '{"ok":true,"repetidos":1,"fallidos":0,"importados":[{"uri":"content://audio/77",'
+        '"nombre":"Disco - Tema.flac","calidad":{"codec":"flac","kbps":null,"hz":96000,"bits":24}}]}';
+    await abrirBiblioteca(tester);
+
+    await tester.tap(find.byTooltip('Importar mi musica'));
+    // La base de datos es de verdad (asincrona): se espera de verdad, y la rueda
+    // de espera no deja que pumpAndSettle acabe hasta que termina.
+    for (int i = 0; i < 12; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 40)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+
+    expect(find.text('1 cancion importada · 1 ya estaba'), findsOneWidget);
+    final CalidadAudio? calidad =
+        await tester.runAsync<CalidadAudio?>(() => Catalogo.instancia.calidadDe('content://audio/77'));
+    expect(calidad?.etiqueta, 'FLAC · 24 bits · 96 kHz');
+    expect(llamadas.where((MethodCall l) => l.method == 'biblioteca').length, greaterThan(1),
+        reason: 'la biblioteca se vuelve a leer para ensenar lo nuevo');
+  });
+
+  testWidgets('importar y echarse atras no dice nada', (WidgetTester tester) async {
+    biblioteca = _conCanciones;
+    await abrirBiblioteca(tester);
+
+    await tester.tap(find.byTooltip('Importar mi musica'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(SnackBar), findsNothing);
+    expect(find.byType(FilaPista), findsNWidgets(3));
   });
 
   testWidgets('una busqueda sin resultados lo dice', (WidgetTester tester) async {
@@ -4086,6 +4125,13 @@ void main() {
 
       expect(find.text('Volumen parejo'), findsOneWidget);
       expect(find.text('Saltar silencios'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Ahorrar datos al bajar'), 300);
+      expect(find.text('DESCARGAS'), findsOneWidget);
+      expect(CalidadConDatos.instancia.ahorrar, isFalse, reason: 'de fabrica se baja siempre lo mejor');
+      await tester.tap(find.text('Ahorrar datos al bajar'));
+      await tester.pump();
+      expect(CalidadConDatos.instancia.ahorrar, isTrue);
+      await tester.scrollUntilVisible(find.text('LISTAS QUE SIGUES'), 300);
       expect(find.text('LISTAS QUE SIGUES'), findsOneWidget);
       await tester.scrollUntilVisible(find.text('Tumbao 2.0.0'), 300);
       expect(find.text('COPIA DE SEGURIDAD'), findsOneWidget);
